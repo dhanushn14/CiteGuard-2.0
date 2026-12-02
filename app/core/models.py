@@ -3,12 +3,18 @@ import os
 from functools import lru_cache
 from math import isfinite
 from threading import Lock
+from time import sleep
 
 import httpx
 
+from app.services.fetch_policy import parse_retry_after
 from backend.config import get_settings
 
 _model_lock = Lock()
+
+
+class InvalidNLIResponse(ValueError):
+    """The provider returned an unusable classification."""
 
 
 def _configure_cpu():
@@ -62,22 +68,31 @@ class GroqNLI:
                     {'index': i, 'text': text} for i, text in enumerate(passages)
                 ]})},
             ])
+        if not isinstance(content, str) or not content.strip():
+            raise InvalidNLIResponse('The verification response was empty.')
         content = content.strip()
         if content.startswith('```') and content.endswith('```'):
             content = content.split('\n', 1)[-1][:-3].strip()
-        data = json.loads(content)
-        results = data['results']
+        try:
+            results = json.loads(content)['results']
+        except (TypeError, KeyError, ValueError) as exc:
+            raise InvalidNLIResponse('The verification response did not contain a results array.') from exc
+        if not isinstance(results, list):
+            raise InvalidNLIResponse('The verification response did not contain a results array.')
         labels = ('ENTAILMENT', 'CONTRADICTION', 'NEUTRAL')
         by_index = {}
         for row in results:
-            index, label, confidence = row['index'], row['label'], float(row['confidence'])
+            try:
+                index, label, confidence = row['index'], row['label'], float(row['confidence'])
+            except (TypeError, KeyError, ValueError) as exc:
+                raise InvalidNLIResponse('The verification response contained an incomplete result.') from exc
             if (type(index) is not int or index in by_index or label not in labels
                     or not isfinite(confidence) or not 0 <= confidence <= 1):
-                raise ValueError('Invalid Groq verification result.')
+                raise InvalidNLIResponse('The verification response contained an invalid result.')
             by_index[index] = [{'label': name, 'score': confidence if name == label else (1 - confidence) / 2}
                                for name in labels]
         if set(by_index) != set(range(len(passages))):
-            raise ValueError('Groq verification results do not match the requested passages.')
+            raise InvalidNLIResponse('The verification results do not match the requested passages.')
         return [by_index[index] for index in range(len(passages))]
 
     def _complete(self, messages):
@@ -101,12 +116,24 @@ class NvidiaNLI(GroqNLI):
             headers={'Authorization': f'Bearer {key}'}, timeout=settings.nvidia_timeout_seconds)
 
     def _complete(self, messages):
-        response = self._client.post('chat/completions', json={
+        payload = {
             'model': self.model_name, 'messages': messages, 'stream': False, 'temperature': 0,
             'max_tokens': 512, 'chat_template_kwargs': {'enable_thinking': False},
-        })
+        }
+        try:
+            response = self._client.post('chat/completions', json=payload)
+        except httpx.TransportError:
+            response = self._client.post('chat/completions', json=payload)
+        else:
+            retry_after = parse_retry_after(response.headers.get('Retry-After'), 60)
+            if response.status_code in (408, 429, 500, 502, 503, 504) and (retry_after is None or retry_after <= 3):
+                sleep(retry_after if retry_after is not None else .5)
+                response = self._client.post('chat/completions', json=payload)
         response.raise_for_status()
-        return response.json()['choices'][0]['message']['content']
+        try:
+            return response.json()['choices'][0]['message']['content']
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise InvalidNLIResponse('NVIDIA NIM returned an incomplete completion.') from exc
 
 
 @lru_cache(maxsize=1)

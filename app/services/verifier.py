@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 from groq import APIConnectionError
 
-from app.core.models import nli_pipeline
+from app.core.models import InvalidNLIResponse, nli_pipeline
 from app.core.schemas import (
     ClaimCitationPair,
     NumericalComparison,
@@ -185,7 +185,7 @@ class Verifier:
         # Clean claim text: strip citation markers and section numbers for NLI
         clean_claim = self._clean_claim(claim.text)
 
-        if self.nli_outage_reason:
+        if self.nli_outage_reason and predictions is _UNSCORED:
             nli_result = {'status': 'INFERENCE_FAILED', 'label': None, 'score': None, 'reason': self.nli_outage_reason}
         elif self.use_nli and self.nli_model:
             failure_reason = None
@@ -208,8 +208,19 @@ class Verifier:
                         403: f'{provider} denied access to the verification model.',
                         404: f'{provider} could not find the configured verification model.',
                         429: f'{provider} rate-limited verification. Retry after the provider quota resets.',
-                    }.get(status_code, f'{provider} could not score these passages. Check the connection and model configuration.')
-                    if status_code in (401, 403, 404, 429) or isinstance(exc, (APIConnectionError, httpx.TransportError)):
+                    }.get(status_code)
+                    if failure_reason is None:
+                        if isinstance(exc, httpx.TimeoutException) or status_code in (408, 504):
+                            failure_reason = f'{provider} did not respond within the verification time limit.'
+                        elif isinstance(exc, (APIConnectionError, httpx.TransportError)):
+                            failure_reason = f'CiteGuard could not connect to {provider}.'
+                        elif isinstance(exc, InvalidNLIResponse):
+                            failure_reason = f'{provider} returned a response without usable passage scores.'
+                        elif status_code is not None:
+                            failure_reason = f'{provider} returned HTTP {status_code} while scoring these passages.'
+                        else:
+                            failure_reason = f'{provider} failed to score these passages.'
+                    if status_code in (401, 403, 404, 429) or (backend == 'groq' and isinstance(exc, APIConnectionError)):
                         self.nli_outage_reason = failure_reason
             if raw_preds is not None and len(raw_preds) > 0:
                 config = getattr(getattr(self.nli_model, 'model', None), 'config', None)
@@ -289,8 +300,17 @@ class Verifier:
             passages = tuple(_truncate_to_words(e.evidence_text, NLI_MAX_WORDS) for e in evidence_list)
             unique_passages = tuple(dict.fromkeys(passages))
             try:
-                scores = model.predict_many(_truncate_to_words(self._clean_claim(claim.text), 80), unique_passages)
+                clean_claim = _truncate_to_words(self._clean_claim(claim.text), 80)
+                scores = model.predict_many(clean_claim, unique_passages)
                 predictions = dict(zip(unique_passages, scores, strict=True))
+            except InvalidNLIResponse as exc:
+                predictions = dict.fromkeys(unique_passages, exc)
+                if model.backend == 'nvidia' and len(unique_passages) > 1:
+                    for text in unique_passages:
+                        try:
+                            predictions[text] = model.predict_many(clean_claim, (text,))[0]
+                        except Exception as single_error:
+                            predictions[text] = single_error
             except Exception as exc:
                 predictions = dict.fromkeys(unique_passages, exc)
             results = [self._verify_one(claim, [e], predictions[text]) for e, text in zip(evidence_list, passages)]
