@@ -51,6 +51,24 @@ def test_open_access_pdf_is_retrieved_validated_and_extracted(monkeypatch, tmp_p
     assert {'identification', 'full_text_discovery', 'full_text_retrieval'} <= stages
 
 
+def test_slow_source_location_does_not_block_the_next_copy(monkeypatch, tmp_path):
+    from app.services import fulltext
+
+    original_fetch = fulltext.fetch_pdf
+
+    async def fetch(url, cfg):
+        if url == 'https://repo.example/slow.pdf':
+            raise TimeoutError
+        return await original_fetch(url, cfg)
+
+    monkeypatch.setattr(fulltext, 'fetch_pdf', fetch)
+    router = base_router(pdf='https://repo.example/slow.pdf', landing='https://repo.example/copy').add(
+        'repo.example/copy', httpx.Response(200, content=article_pdf()))
+    record, _ = resolve(monkeypatch, tmp_path, router)
+    assert record['status'] == 'FULL_TEXT'
+    assert any(a['outcome'] == 'TIMEOUT' for a in record['attempts'])
+
+
 def test_identified_but_no_full_text_is_metadata_only_not_nonexistent(monkeypatch, tmp_path):   # case 5
     record, metadata = resolve(monkeypatch, tmp_path, base_router().add('doi.org/10.5555', httpx.Response(404)))
     assert record['identification']['status'] == 'IDENTIFIED_HIGH_CONFIDENCE'
@@ -152,6 +170,9 @@ def test_upload_pipeline_verifies_claim_from_open_html(monkeypatch, tmp_path, ba
             assert request.url.host == 'integrate.api.nvidia.com'
             body = json.loads(request.content)
             assert body['chat_template_kwargs']['enable_thinking'] is False
+            if not requests and not getattr(nim, 'timed_out', False):
+                nim.timed_out = True
+                raise httpx.ReadTimeout('Temporary timeout', request=request)
             return httpx.Response(200, json={'choices': [{'message': {'content': complete(**body)}}]})
 
         model = NvidiaNLI(settings(nvidia_api_key='testing'))

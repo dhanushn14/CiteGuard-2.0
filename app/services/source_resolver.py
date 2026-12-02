@@ -33,7 +33,7 @@ class SourceResolver:
     async def _resolve_with_deadline(self, raw):
         async with asyncio.timeout_at(self.deadline):
             async with self.semaphore:
-                return await asyncio.wait_for(self._resolve(raw), timeout=60)
+                return await asyncio.wait_for(self._resolve(raw), timeout=75)
 
     async def _resolve(self, raw):
         source_id = 'SRC-' + hashlib.sha256(raw.encode()).hexdigest()[:12]

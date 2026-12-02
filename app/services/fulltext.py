@@ -267,16 +267,29 @@ async def retrieve_full_text(best: dict, ref: dict, locations: list[dict], setti
     'extraction', 'failure_reason', 'attempts', 'abstract_only_pages'}."""
     attempts, outcome_summary = [], []
     extraction_failures, identity_failures = [], []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 45
     for loc in locations:
         url, provider = loc['url'], loc.get('provider') or provider_for(loc['url'])
-        if loc.get('kind') == 'jats':
-            if providers is None:
-                continue
-            document, att = await fetch_jats(providers, loc)
+        if loop.time() >= deadline:
+            break
+        is_jats = loc.get('kind') == 'jats'
+        if is_jats and providers is None:
+            continue
+        try:
+            async with asyncio.timeout_at(min(deadline, loop.time() + 12)):
+                if is_jats:
+                    document, att = await fetch_jats(providers, loc)
+                else:
+                    fetched = await fetch_pdf(url, settings)
+        except TimeoutError:
+            attempts.append(Attempt(provider, url, 'TIMEOUT', 'This source location did not respond in time.').as_dict())
+            outcome_summary.append('source location timed out')
+            continue
+        if is_jats:
             attempts += att
             digest = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest() if document else None
         else:
-            fetched = await fetch_pdf(url, settings)
             for a in fetched.get('attempts', []):
                 a.setdefault('location_provider', provider)
             attempts += fetched.get('attempts', [])
@@ -289,11 +302,13 @@ async def retrieve_full_text(best: dict, ref: dict, locations: list[dict], setti
                                         'This document is the submitted manuscript; it cannot verify itself.').as_dict())
                 continue
             try:
-                if fetched.get('format') == 'html':
-                    document = await asyncio.to_thread(extract_html, Path(fetched['path']).read_bytes(),
-                                                       urlsplit(fetched['url']).hostname or 'web page')
-                else:
-                    document = await asyncio.wait_for(asyncio.to_thread(extract_pdf, fetched['path'], digest), 120)
+                async with asyncio.timeout_at(deadline):
+                    if fetched.get('format') == 'html':
+                        content = await asyncio.to_thread(Path(fetched['path']).read_bytes)
+                        document = await asyncio.to_thread(extract_html, content,
+                                                           urlsplit(fetched['url']).hostname or 'web page')
+                    else:
+                        document = await asyncio.to_thread(extract_pdf, fetched['path'], digest)
             except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
                 message = str(exc)
                 cause = message.split(':', 1)[0] if re.match(r'^[A-Z_]+:', message) else 'PARSE_FAILED'
