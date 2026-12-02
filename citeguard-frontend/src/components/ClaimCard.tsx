@@ -17,9 +17,7 @@ export default function ClaimCard({ claim, selected, onSelect }: {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const verdict = claim.final_verdict || 'INSUFFICIENT_EVIDENCE';
-  // partial support is deliberately 'uncertain', never styled as supported; legacy names kept for stored reports
-  const tone = ['VERIFIED_SUPPORTED', 'SUPPORTED'].includes(verdict) ? 'supported'
-    : ['VERIFIED_CONTRADICTED', 'CONTRADICTED'].includes(verdict) ? 'contradicted' : 'uncertain';
+  const tone = verdict === 'SUPPORTED' ? 'supported' : verdict === 'CONTRADICTED' ? 'contradicted' : 'uncertain';
   return <article className={`claim-card ${tone} ${selected ? 'selected' : ''}`}>
     <button className="w-full text-left cursor-pointer" onClick={onSelect} aria-pressed={selected}>
       <div className="flex justify-between gap-2 text-xs mb-2">
@@ -27,7 +25,7 @@ export default function ClaimCard({ claim, selected, onSelect }: {
         <span>{verdict.toLowerCase().replaceAll('_',' ')}</span>
       </div>
       <p className="text-sm leading-relaxed line-clamp-3">{claim.text}</p>
-      <p className="mt-2 text-xs text-slate-500">Page {claim.page_number ?? 'unknown'} · {claim.atomic_claim_id || claim.claim_group_id}{claim.evidence_tier === 'abstract' ? ' · abstract only' : ''}{claim.review_required ? ' · review' : ''}</p>
+      <p className="mt-2 text-xs text-slate-500">Page {claim.page_number} · {claim.claim_group_id}</p>
     </button>
     <button onClick={() => setExpanded(!expanded)} aria-expanded={expanded} aria-controls={panelId}
       className="text-xs font-semibold mt-3 text-slate-600 cursor-pointer">{expanded ? '− Hide explanation' : '+ Why this verdict?'}</button>

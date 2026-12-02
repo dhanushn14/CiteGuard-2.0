@@ -62,10 +62,10 @@ const ProcessingView: React.FC<ProcessingViewProps> = ({ params, onComplete, onE
         : api.runBenchmark();
       requestRef.current = { attempt, promise };
     }
-    const started = Date.now();
+    const controller = new AbortController();
     const poll = async (jobId: string) => {
       try {
-        const response = await fetch(`${API_BASE_URL}/jobs/${jobId}`);
+        const response = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { signal: controller.signal });
         if (!response.ok) throw new Error('Unable to read analysis status.');
         const message = await response.json();
         if (!active) return;
@@ -80,7 +80,6 @@ const ProcessingView: React.FC<ProcessingViewProps> = ({ params, onComplete, onE
             ? { ...step, name: update.name, status: update.status, detail: update.detail }
             : step.id < update.step_id ? { ...step, status: 'complete' } : step));
         }
-        if (Date.now() - started > 15 * 60 * 1000) throw new Error('Analysis timed out. Please retry.');
         timer = setTimeout(() => { void poll(jobId); }, 750);
       } catch (error) {
         fail(error instanceof Error ? error.message : 'Analysis failed.');
@@ -88,10 +87,10 @@ const ProcessingView: React.FC<ProcessingViewProps> = ({ params, onComplete, onE
     };
     requestRef.current.promise.then(result => {
       if (!active) return;
-      if (result.status === 'completed') callbacks.current.onComplete(result);
+      if (params.type === 'benchmark') callbacks.current.onComplete(result);
       else void poll(result.job_id);
     }).catch(error => fail(error.message || 'Could not connect to backend.'));
-    return () => { active = false; clearTimeout(timer); };
+    return () => { active = false; controller.abort(); clearTimeout(timer); };
   }, [params, attempt]);
 
   const handleRetry = () => {
