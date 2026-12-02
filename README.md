@@ -38,8 +38,6 @@ Copy-Item .env.example .env
 # Explicit, optional model download:
 python scripts/prepare_models.py
 .\start.ps1
-
-.\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 Open http://127.0.0.1:8000. Select a PDF, click Verify, wait for source lookup and verification, then inspect results. Reports can be reopened using `?job=<job_id>`. JSON and CSV exports use the canonical decisions.
@@ -106,12 +104,3 @@ The E2E script performs a real multipart upload through FastAPI, executes the ac
 - DistilBERT MNLI and MS-MARCO models are general-purpose models, not calibrated scientific fact checkers. NLI can misread negation, long context, tables, equations and technical language. Review original passages; model confidence is not probability of correctness.
 - Numerical support covers explicit quantities and narrowly defined percentage changes. Statistical significance, confidence intervals, implicit baselines, derived formulas and semantic measurement alignment are incomplete. Matching numbers alone does not prove a claim.
 - Jobs use a single-process local store. There is no distributed queue, account isolation, production retention policy or hardened multi-user deployment. Keep the default loopback binding.
-
-## Model readiness, verdict policy, tests
-See `docs/MODELS.md` (setup, offline use, failure causes) and `docs/VERIFICATION_POLICY.md` (verdicts, enforcement rules, statistics).
-
-```bash
-python -m unittest tests.test_verdict_policy tests.test_stats tests.test_model_health tests.test_fetch_policy tests.test_claims tests.test_benchmark_metrics   # dependency-free
-pytest                                   # full suite (needs requirements.txt); mocked network/models
-python scripts/run_benchmark.py --mode neural   # labelled benchmark (needs prepared models)
-```

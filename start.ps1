@@ -1,8 +1,15 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+$nodeDir = Join-Path $env:LOCALAPPDATA 'nodejs'
+if (Test-Path $nodeDir) {
+    $env:PATH = "$nodeDir;$env:PATH"
+}
 $pythonPath = Join-Path $PSScriptRoot '.venv312\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonPath)) {
     $pythonPath = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+}
+if (-not (Test-Path -LiteralPath $pythonPath)) {
+    $pythonPath = Join-Path (Split-Path $PSScriptRoot -Parent) '.venv312\Scripts\python.exe'
 }
 if (-not (Test-Path -LiteralPath $pythonPath)) {
     throw 'Create a Python environment and install requirements.txt first. See README.md.'
