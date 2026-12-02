@@ -30,7 +30,7 @@ from app.services.identification import fold, norm_surname, norm_title, title_to
 from backend.config import ROOT
 
 PARSED_CACHE = ROOT / 'data' / 'cache' / 'parsed'
-PARSER_VERSION = 'v2.1-2'  # bump whenever extraction output changes (cache key)
+PARSER_VERSION = 'v2.1-3'  # bump whenever extraction output changes (cache key)
 MIN_FULLTEXT_WORDS = 1200
 NON_EVIDENCE_SECTIONS = re.compile(r'^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|'
                                    r'acknowledg(?:e)?ments?|funding|author contributions|competing interests|'
@@ -305,6 +305,12 @@ async def retrieve_full_text(best: dict, ref: dict, locations: list[dict], setti
             outcome_summary.append('JATS not available')
             continue
         identity = validate_identity(best, document)
+        arxiv_id = re.sub(r'v\d+$', '', best.get('arxiv_id') or '', flags=re.I)
+        location = urlsplit(url)
+        if (document['format'] == 'pdf' and arxiv_id and location.hostname in {'arxiv.org', 'www.arxiv.org', 'export.arxiv.org'}
+                and location.path.removesuffix('.pdf') == '/pdf/' + arxiv_id):
+            identity = {'valid': True, 'method': 'exact_arxiv_url', 'checks': identity['checks'],
+                        'reason': 'PDF retrieved from the canonical arXiv endpoint for the exact cited identifier.'}
         if not identity['valid']:
             attempts.append(Attempt(provider, url, 'IDENTITY_MISMATCH',
                                     identity['reason'] + ' The document was NOT used as evidence.').as_dict())

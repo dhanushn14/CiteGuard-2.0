@@ -30,6 +30,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
+from functools import partial
 from urllib.parse import quote
 
 import httpx
@@ -48,7 +49,7 @@ IDENTIFIED = frozenset({IDENTIFIED_HIGH, IDENTIFIED_REVIEW})
 CONCLUSIVE = frozenset({IDENTIFIED_HIGH, IDENTIFIED_REVIEW, AMBIGUOUS, NOT_FOUND})
 
 CACHE_DIR = ROOT / 'data' / 'cache' / 'identification'
-CACHE_VERSION = 'v2.1-2'  # bump whenever parsing/scoring changes (cache key)
+CACHE_VERSION = 'v2.1-4'  # bump whenever parsing/scoring changes (cache key)
 STOPWORDS = frozenset('a an the of and or for in on to with by from at as is are via its their into using'.split())
 
 
@@ -90,11 +91,12 @@ def title_similarity(reference_titles: list[str], candidate_title: str, referenc
         ref_main = norm_title(re.split(r'[:?]', fold(ref))[0])
         if len(ref_main) >= 12 and ref_main == cand_main:
             best = max(best, .9)
-    if not reference_titles and reference_text:
-        # No parsed title: fall back to containment of the candidate title in the whole reference string.
+    if reference_text:
+        # Exact containment also recovers titles that bibliography layout heuristics split incorrectly.
         whole = norm_title(reference_text)
-        if len(cand) >= 15 and cand in whole:
-            return 0.95
+        if len(cand) >= 15 and f' {cand} ' in f' {whole} ':
+            return max(best, .95)
+    if not reference_titles and reference_text:
         toks = title_tokens(cand)
         if toks:
             best = max(best, .9 * sum(t in whole.split() for t in toks) / len(toks))
@@ -184,8 +186,8 @@ def score_candidate(ref: dict, cand: Candidate) -> MatchScore:
         overlap = round(sum(s in cand_surnames for s in considered) / len(considered), 3)
     elif cand_surnames and not ref_surnames:
         # Reference without parsed authors: look for candidate surnames anywhere in the raw entry.
-        whole = norm_surname(ref.get('normalized_reference', ''))
-        hits = [s for s in cand_surnames[:5] if len(s) > 2 and s in whole]
+        words = set(norm_title(ref.get('normalized_reference', '')).split())
+        hits = [s for s in cand_surnames[:5] if len(s) > 2 and s in words]
         if hits:
             first_match, overlap = cand_surnames[0] in hits, round(len(hits) / min(5, len(cand_surnames)), 3)
 
@@ -242,6 +244,9 @@ def score_candidate(ref: dict, cand: Candidate) -> MatchScore:
     elif tsim >= .92 and authors_ok and year == 'mismatch':
         decision = 'REVIEW'
         reasons.append(f'Title and authors agree but publication year differs ({ref.get("year")} vs {cand.year}).')
+    elif tsim >= .95 and first_match and year == 'unknown':
+        decision = 'REVIEW'
+        reasons.append(f'Title similarity {tsim:.2f} and first author agree; publication year is missing.')
     elif tsim >= .92 and year_ok:
         decision = 'REVIEW'
         reasons.append(f'Title similarity {tsim:.2f} and year {year}; authors could not be compared.')
@@ -389,7 +394,7 @@ class Providers:
 
     async def crossref_search(self, ref):
         query = ' '.join(filter(None, [ref.get('title'), ' '.join(ref.get('author_surnames', [])[:3]),
-                                       ref.get('venue'), str(ref.get('year') or '')])) or ref['normalized_reference']
+                                       str(ref.get('year') or '')])) or ref['normalized_reference']
         out, resp, att = await self._get('crossref', 'https://api.crossref.org/works',
                                          {'query.bibliographic': query[:600], 'rows': 5, 'mailto': self.s.api_contact_email},
                                          query_kind='bibliographic search')
@@ -656,6 +661,10 @@ class ReferenceIdentifier:
         return self
 
     async def __aexit__(self, *exc):
+        pending = [task for task in self._memo.values() if not task.done()]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         if self.providers:
             await self.providers.__aexit__(*exc)
 
@@ -694,7 +703,7 @@ class ReferenceIdentifier:
         key = self._key(ref['normalized_reference'])
         if key not in self._memo:
             self._memo[key] = asyncio.ensure_future(self._identify_cached(key, ref))
-        return await self._memo[key]
+        return await asyncio.shield(self._memo[key])
 
     async def _identify_cached(self, key, ref):
         cached = self._load(key)
@@ -732,18 +741,18 @@ class ReferenceIdentifier:
 
         stages = []
         if ref.get('arxiv_id'):
-            stages.append([('arxiv', p.arxiv_id(ref['arxiv_id'])), ('semantic_scholar', p.s2_lookup('ARXIV:' + _clean_arxiv(ref['arxiv_id'])))])
+            stages.append([('arxiv', partial(p.arxiv_id, ref['arxiv_id'])),
+                           ('semantic_scholar', partial(p.s2_lookup, 'ARXIV:' + _clean_arxiv(ref['arxiv_id'])))])
         if ref.get('doi'):
-            stages.append([('crossref', p.crossref_doi(ref['doi'])), ('openalex', p.openalex_doi(ref['doi']))])
-        stages.append([('crossref', p.crossref_search(ref)), ('openalex', p.openalex_search(ref))])
-        stages.append([('semantic_scholar', p.s2_match(ref))])
-        stages.append([('arxiv', p.arxiv_search(ref))])
+            stages.append([('crossref', partial(p.crossref_doi, ref['doi'])),
+                           ('openalex', partial(p.openalex_doi, ref['doi']))])
+        stages.append([('crossref', partial(p.crossref_search, ref)), ('openalex', partial(p.openalex_search, ref))])
+        stages.append([('semantic_scholar', partial(p.s2_match, ref))])
+        stages.append([('arxiv', partial(p.arxiv_search, ref))])
         for index, stage in enumerate(stages):
             if best_decision() == 'HIGH' and index > 0:
-                for _, coro in stage:
-                    coro.close()  # never awaited: identification already conclusive
-                continue
-            results = await asyncio.gather(*(coro for _, coro in stage))
+                break
+            results = await asyncio.gather(*(request() for _, request in stage))
             for (provider, _), (outcome, cands, attempt) in zip(stage, results):
                 take(provider, outcome, cands, attempt)
 

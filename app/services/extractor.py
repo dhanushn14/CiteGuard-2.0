@@ -1,7 +1,6 @@
 import re
 from typing import Any
 
-from app.core.claims import associate, predicate_components, split_clauses, validate_page
 from app.core.schemas import ClaimCitationPair
 
 
@@ -68,8 +67,7 @@ class Extractor:
                 return m.group(0)
         return ""
 
-    def extract(self, paragraphs: list[dict[str, Any]], references=None, enricher=None, enrich=True,
-                total_pages: int | None = None, manuscript_id: str = '') -> list[ClaimCitationPair]:
+    def extract(self, paragraphs: list[dict[str, Any]], references=None, enricher=None, enrich=True) -> list[ClaimCitationPair]:
         """
         Scans paragraphs for claims that contain academic citations.
         Each cited SENTENCE is extracted exactly ONCE (deduplicated), paired with
@@ -84,8 +82,7 @@ class Extractor:
                 continue
 
             para_text = para["text"]
-            # Never default to page 1: an unmapped or impossible page stays unknown and is flagged.
-            page_number, page_status = validate_page(para.get("page_number"), total_pages)
+            page_number = para.get("page_number", 1)
             section = para.get("section", "Body")
 
             sentences = self._split_sentences(para_text)
@@ -95,39 +92,31 @@ class Extractor:
                 if not self._has_citation(sentence):
                     continue
 
-                located: dict[str, int] = {}
+                markers = []
                 for pattern in (self.bracket_pattern, self.author_year_pattern, self.inline_author_year):
                     for match in pattern.finditer(sentence):
-                        for marker in self._expand_marker(match.group(0)):
-                            located.setdefault(marker, match.start())
-                clauses = split_clauses(sentence)
-                sentence_id = f'CLM-{sentence_index:04d}'
-                for assoc in associate(sentence, clauses, list(located.items())):
-                    clause = clauses[assoc.clause_index]
-                    claim_text = clause.proposition or clause.text
-                    key = (claim_text, assoc.marker, page_number)
+                        marker = match.group(0)
+                        if marker.startswith('['):
+                            for part in marker[1:-1].split(','):
+                                nums = re.findall(r'\d+', part)
+                                if len(nums) == 2:
+                                    markers.extend(f'[{n}]' for n in range(int(nums[0]), min(int(nums[1]), int(nums[0]) + 100) + 1))
+                                else:
+                                    markers.append(f'[{nums[0]}]')
+                        else:
+                            markers.append(marker)
+                for marker in dict.fromkeys(markers):
+                    key = (sentence, marker, page_number)
                     if key in seen_sentences:
                         continue
                     seen_sentences.add(key)
-                    pairs.append(ClaimCitationPair(id=f'claim_{len(pairs)+1:04d}', text=claim_text,
-                        context=para_text, citation_marker=assoc.marker, page_number=page_number, section=section,
-                        page_mapping=page_status, manuscript_id=manuscript_id,
-                        claim_group_id=sentence_id, sentence_id=sentence_id, sentence_text=sentence,
-                        atomic_claim_id=f'{sentence_id}.{assoc.clause_index + 1}',
-                        citation_id='CIT-' + re.sub(r'[^A-Za-z0-9]', '', assoc.marker),
+                    pairs.append(ClaimCitationPair(id=f'claim_{len(pairs)+1:04d}', text=sentence,
+                        context=para_text, citation_marker=marker, page_number=page_number, section=section,
+                        claim_group_id=f'CLM-{sentence_index:04d}', citation_id='CIT-' + re.sub(r'[^A-Za-z0-9]', '', marker),
                         sentence_index=sentence_index, paragraph=para.get('paragraph', 0),
-                        association_confidence=assoc.association, association_type=assoc.association,
-                        ambiguity_status=assoc.ambiguity, association_rationale=assoc.rationale,
-                        clause_text=clause.text, decomposition_method=clause.split_method,
-                        clause_relation=clause.relation, decomposition_rationale=clause.rationale,
-                        decomposition_uncertain=clause.uncertain,
-                        predicate_components=predicate_components(claim_text),
+                        association_confidence='uncertain' if len(markers) > 1 or len(sentence.split()) > 80 else 'sentence_local',
                         claim_type=self._claim_type(sentence)))
         from app.services.reference_metadata import CompositeEnricher, reference_for_marker
-        for pair in pairs:
-            entry = reference_for_marker(pair.citation_marker, references or [])
-            if entry:
-                pair.resolved_reference_id = f'REF-{references.index(entry) + 1:03d}'
         if not enrich:
             return pairs
         enricher = enricher or CompositeEnricher()
@@ -135,19 +124,6 @@ class Extractor:
             raw = reference_for_marker(pair.citation_marker, references or [])
             pair.reference_metadata = enricher.enrich(raw)
         return pairs
-
-    @staticmethod
-    def _expand_marker(marker: str) -> list[str]:
-        if not marker.startswith('['):
-            return [marker]
-        out = []
-        for part in marker[1:-1].split(','):
-            nums = re.findall(r'\d+', part)
-            if len(nums) == 2:
-                out.extend(f'[{n}]' for n in range(int(nums[0]), min(int(nums[1]), int(nums[0]) + 100) + 1))
-            elif nums:
-                out.append(f'[{nums[0]}]')
-        return out
 
     @staticmethod
     def _claim_type(sentence: str) -> str:

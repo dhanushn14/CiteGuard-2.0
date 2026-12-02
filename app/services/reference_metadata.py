@@ -8,6 +8,7 @@ from threading import Lock
 import httpx
 
 from app.core.schemas import ReferenceMetadata
+from app.services.document_parser import reference_record
 from backend.config import get_settings
 
 _ARXIV_LOCK = Lock()
@@ -25,9 +26,26 @@ def reference_for_marker(marker, references):
     else:
         year = re.search(r'\b(?:19|20)\d{2}[a-z]?\b', marker)
         author = re.search(r'[A-Za-z][A-Za-z-]+', marker)
-        matches = [entry for entry in references if year and author
-                   and re.search(r'\b' + re.escape(year[0]) + r'\b', entry)
-                   and re.search(r'\b' + re.escape(author[0]) + r'\b', entry, re.I)]
+        if not year or not author:
+            return ''
+        structured, fallback = [], []
+        for entry in references:
+            record = reference_record(entry, 1)
+            surnames = record['author_surnames']
+            if surnames:
+                label = record['year_label']
+                if surnames[0].casefold() == author[0].casefold() and (
+                    label == year[0] or (len(year[0]) == 4 and str(record['year']) == year[0])
+                ):
+                    structured.append((entry, len(surnames)))
+            elif re.search(r'\b' + re.escape(year[0]) + r'\b', entry) and re.search(
+                    r'\b' + re.escape(author[0]) + r'\b', entry, re.I):
+                fallback.append(entry)
+        if len(structured) > 1 and re.fullmatch(r'\(?\s*[\w-]+[,\s]+\(?\d{4}[a-z]?\)', marker):
+            single_author = [entry for entry, count in structured if count == 1]
+            if len(single_author) == 1:
+                return single_author[0]
+        matches = [entry for entry, _ in structured] or fallback
     return matches[0] if len(matches) == 1 else ''
 
 
@@ -52,13 +70,20 @@ class BaseEnricher:
         title = normalize(paper.get('title') or '')
         title_match = len(title) >= 15 and title in normalize(reference)
         years = re.findall(r'\b(?:19|20)\d{2}\b', reference)
-        year_match = bool(years) and str(paper.get('year')) in years
+        paper_year = paper.get('year')
+        # Exact year match or ±1 year tolerance (preprint vs proceedings year often differ by 1)
+        year_match = bool(years) and (str(paper_year) in years or
+                                      (paper_year is not None and any(abs(int(y) - paper_year) <= 1 for y in years)))
         surnames = [a.get('name', '').split()[-1] for a in paper.get('authors', []) if a.get('name', '').strip()]
         overlap = sum(normalize(name) in normalize(reference) for name in surnames) / max(1,len(surnames))
-        return {'accepted': title_match and overlap > 0 and year_match, 'method': 'title_author_year',
+        # Accept if title containment + good author overlap (even without exact year), OR all three match.
+        # Strong match: title + majority authors is sufficient to identify a paper unambiguously.
+        strong_match = title_match and overlap >= 0.5
+        accepted = strong_match or (title_match and overlap > 0 and year_match)
+        return {'accepted': accepted, 'method': 'title_author_year',
                 'title': paper.get('title'), 'doi': candidate_doi, 'title_containment': title_match,
                 'author_overlap': overlap, 'year_match': year_match,
-                'score': .7 * title_match + .2 * overlap + .1 * year_match}
+                'score': .6 * title_match + .25 * overlap + .15 * year_match}
 
     @staticmethod
     def _matches(paper, reference, doi):
@@ -197,11 +222,32 @@ class ArxivEnricher(BaseEnricher):
         params = {'search_query': search_str, 'max_results': 3}
         from app.services.document_parser import ARXIV
         arxiv_match = ARXIV.search(raw_reference)
+        ml_venues = re.compile(
+            r'\b(neurips|nips|icml|iclr|acl|emnlp|naacl|coling|cvpr|iccv|eccv|aaai|ijcai|interspeech|sigir)\b',
+            re.I)
         if arxiv_match:
             params = {'id_list': arxiv_match[1], 'max_results': 1}
         elif 'arxiv' not in raw_reference.lower() and 'corr' not in raw_reference.lower():
-            fallback.status = 'not_applicable'
-            return fallback
+            # For ML/NLP conference papers try arXiv title search as a fallback.
+            if not ml_venues.search(raw_reference):
+                fallback.status = 'not_applicable'
+                return fallback
+            # Strip number prefix and venue/pages info to focus on title words.
+            clean = re.sub(r'^\s*(?:\[\d+\]|\d+[.)])\s*', '', raw_reference)
+            clean = re.sub(r'\.\s+In\s+.*', '.', clean, flags=re.I)
+            clean = re.sub(r',\s+pages?\s+[\d\-]+.*', '', clean)
+            stopwords = {
+                'with', 'from', 'that', 'this', 'they', 'their', 'have', 'been', 'using',
+                'based', 'into', 'over', 'more', 'than', 'each', 'both', 'also', 'such',
+                'advances', 'information', 'processing', 'systems', 'proceedings', 'neural',
+            }
+            title_words = [w for w in re.findall(r'[a-zA-Z]{4,}', clean)
+                           if w.lower() not in stopwords][:7]
+            if len(title_words) < 3:
+                fallback.status = 'not_applicable'
+                return fallback
+            search_str = ' AND '.join(f'ti:{w}' for w in title_words[:5])
+            params = {'search_query': search_str, 'max_results': 5}
         
         try:
             with httpx.Client(timeout=min(10.0, remaining), follow_redirects=True, transport=self.transport) as client:
