@@ -15,42 +15,22 @@ class ReasoningGenerator:
         self.calls = 0
 
     def explain(self, result, neural):
-        """Template explanation grounded ONLY in recorded outputs. With no passage, it says so and stops."""
         engine = 'NLI' if neural else 'the conservative lexical baseline'
         verdict = result.final_verdict if result.decision_reason else result.status.value
-        result.reasoning_provider = 'template'
         if not result.evidence_list:
-            result.reasoning = ((result.decision_reason or 'No source passage was retrieved.') +
-                                ' No source passage was examined for this pair, so there is no evidence-based explanation to give.')
-            return result
-        parts = [result.decision_reason] if result.decision_reason else []
-        nli = result.nli or {}
-        chosen = next((e for e in result.evidence_list if e.evidence_id and e.evidence_id == nli.get('chosen_evidence_id')),
-                      result.evidence_list[0])
-        where = ', '.join(filter(None, [f'source page {chosen.page_number}' if chosen.page_number else None,
-                                        f'section "{chosen.section}"' if chosen.section else None])) or 'an unlocated passage'
-        tier = 'the provider abstract' if getattr(chosen, 'evidence_tier', 'full_text') == 'abstract' else 'the source full text'
-        if nli.get('status') == 'SUCCESS':
-            scores = nli.get('scores') or {}
-            score_text = ', '.join(f'{k.lower()} {v:.2f}' for k, v in scores.items()) if scores else 'no scores'
-            parts.append(f"{nli.get('passages_scored', 1)} passage(s) from {tier} were scored by NLI ({nli.get('model', 'model')}). "
-                         f"The decisive passage ({chosen.evidence_id}, {where}) was classified "
-                         f"{nli.get('decision_label') or nli.get('label')} with raw scores {score_text} "
-                         '(uncalibrated model outputs, not probabilities that the citation is correct).')
-            components = nli.get('components') or []
-            if components:
-                parts.append('Component checks: ' + '; '.join(f'"{c["text"]}" -> {c["verdict"]}' for c in components) + '.')
-        elif result.reason_code != 'NLI_NOT_RUN':  # that reason already says so
-            parts.append(f"Semantic verification did not run (status: {nli.get('status') or 'none'}); the passages below are "
-                         'candidates located by retrieval ranking and do not establish support.')
-        comparison = result.numerical_comparison
-        if comparison and comparison.has_numerical_data:
-            parts.append('Some claim values are missing or different in the selected evidence.' if comparison.is_match is False
-                         else 'Matching values still require contextual interpretation.')
-        parts.append('The retrieved passages and individual checks are listed below.')
-        result.reasoning = ' '.join(parts)
-        if nli.get('status') != 'SUCCESS':
-            return result  # the optional language model may only rephrase a result that exists
+            fallback = 'No matching source passage was retrieved. The claim requires source evidence before it can be verified.'
+        else:
+            fallback = f'The final verdict is {verdict.lower()} with a {result.confidence:g}% score from {engine}.'
+            comparison = result.numerical_comparison
+            fallback += (' Some claim values are missing or different in the selected evidence.'
+                         if comparison and comparison.is_match is False else
+                         ' Matching values still require contextual interpretation.'
+                         if comparison and comparison.has_numerical_data else
+                         ' This score describes evidence alignment and is not a probability that the claim is true.')
+        if result.decision_reason:
+            fallback = result.decision_reason + ' The source passages and individual checks are listed below.'
+        result.reasoning = fallback
+        result.reasoning_provider = 'template'
         key = self.settings.groq_api_key.get_secret_value().strip()
         if not key or self.disabled or self.calls >= 20:
             return result
@@ -58,7 +38,7 @@ class ReasoningGenerator:
         try:
             with self.client_factory(api_key=key, timeout=self.settings.groq_timeout_seconds, max_retries=0) as client:
                 completion = client.chat.completions.create(
-                    model='llama-3.1-8b-instant', temperature=0, max_completion_tokens=180,
+                    model='qwen/qwen3.8-27b', temperature=0, max_completion_tokens=180,
                     messages=[
                         {'role': 'system', 'content':
                          'Explain the supplied verification result in exactly two short sentences. '

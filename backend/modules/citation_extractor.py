@@ -17,9 +17,9 @@ class CrossrefEnricher:
         self.request = request or requests.get
         self.cache = {}
         self.disabled_reason = None
-        self.deadline = time.monotonic() + 20
+        self.deadline = time.monotonic() + 60
         self.requests = 0
-        self.max_requests = 20
+        self.max_requests = 50
 
     def enrich(self, raw_reference):
         fallback = ReferenceMetadata(raw_reference=raw_reference)
@@ -64,8 +64,24 @@ class CrossrefEnricher:
                         abstract=paper['abstract'], venue=paper['venue'], year=paper['year'],
                         authors=[author['name'] for author in paper['authors']],
                         pdf_url=paper.get('pdf_url'))
+                elif matches:
+                    # Deduplicate: if all accepted candidates share the same normalized title,
+                    # pick the one with a PDF URL, or the first (lowest DOI score = most canonical).
+                    def _norm_title(p):
+                        return re.sub(r'[^a-z0-9]', '', (p.get('title') or '').lower())
+                    unique_titles = set(_norm_title(p) for p in matches)
+                    if len(unique_titles) == 1:
+                        # All same title — prefer the one with a pdf_url, otherwise first
+                        paper = next((p for p in matches if p.get('pdf_url')), matches[0])
+                        fallback = ReferenceMetadata(raw_reference=raw_reference, provider='crossref',
+                            status='enriched', title=paper['title'], doi=paper['externalIds']['DOI'],
+                            abstract=paper['abstract'], venue=paper['venue'], year=paper['year'],
+                            authors=[author['name'] for author in paper['authors']],
+                            pdf_url=paper.get('pdf_url'))
+                    else:
+                        fallback.status = 'ambiguous_match'
                 else:
-                    fallback.status = 'ambiguous_match' if matches else 'not_found'
+                    fallback.status = 'not_found'
         except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError, IndexError):
             fallback.status = 'api_unavailable'
         if 'papers' in locals():

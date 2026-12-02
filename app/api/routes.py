@@ -11,7 +11,6 @@ from fastapi import APIRouter, File, HTTPException, UploadFile, WebSocket, WebSo
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from app.core.models import model_health, registry
 from app.evaluation.evaluator import CiteGuardEvaluator
 from app.services.orchestrator import Orchestrator
 
@@ -64,7 +63,8 @@ async def run_job(job_id, cleanup, kwargs):
         result = await orchestrator.run_pipeline(job_id=job_id, progress_callback=progress, **kwargs)
         STATES[job_id] = {'status': 'completed', 'data': result.model_dump(mode='json')}
     except Exception as exc:
-        STATES[job_id] = {'status': 'error', 'message': str(exc)}
+        message = str(exc) or 'Document analysis could not finish. Check that the PDF opens and contains readable pages.'
+        STATES[job_id] = {'status': 'error', 'message': message}
     finally:
         persist(job_id, STATES[job_id])
         for path in cleanup:
@@ -83,18 +83,7 @@ def submit(cleanup=(), **kwargs):
 
 @router.get('/health')
 def health():
-    # Reports the CURRENT state of each model without forcing a load: NOT_CHECKED / READY / UNAVAILABLE (+ cause).
-    models = registry().all_status()
-    ready = all(m['status'] == 'READY' for m in models.values())
-    return {'status': 'healthy', 'mode': 'neural' if orchestrator.use_models else 'baseline',
-            'verification_ready': ready and orchestrator.use_models,
-            'models': {k: {f: v[f] for f in ('status', 'stage', 'cause', 'error', 'remedy', 'device') if f in v} for k, v in models.items()}}
-
-
-@router.get('/models/health')
-async def models_health(refresh: bool = False):
-    """Loads (once) and probes each model with real inference. refresh=true discards cached state and retries."""
-    return await asyncio.to_thread(model_health, refresh)
+    return {'status': 'healthy', 'mode': 'neural' if orchestrator.use_models else 'baseline'}
 
 
 @router.post('/analyze-text', status_code=202)
@@ -156,9 +145,7 @@ def export(job_id: str, format: str = 'json'):
         raise HTTPException(400, 'Format must be json or csv.')
     output = io.StringIO()
     writer = csv.writer(output)
-    fields = ['id', 'sentence_id', 'atomic_claim_id', 'resolved_reference_id', 'citation_marker', 'page_number', 'text',
-              'final_verdict', 'reason_code', 'review_required', 'semantic_verification_completed', 'decision_reason',
-              'confidence', 'source_document', 'evidence', 'numerical_check', 'next_action']
+    fields = ['id', 'citation_marker', 'text', 'final_verdict', 'decision_reason', 'confidence', 'source_document', 'evidence', 'numerical_check']
     writer.writerow(fields)
     for claim in data['claims']:
         writer.writerow([str(claim.get(f) or '') for f in fields])
