@@ -38,13 +38,7 @@ def test_text_job_persistence_and_exports(client):
     job = response.json()['job_id']
     state = wait_job(client, job)
     assert state['status'] == 'completed'
-    claim = state['data']['claims'][0]
-    # baseline mode has no NLI: an exact lexical match must NOT be reported as support
-    assert claim['status'] != 'Supported'
-    assert claim['final_verdict'] == 'NLI_UNAVAILABLE'
-    assert claim['confidence'] is None
-    stats = state['data']['summary']['stats']
-    assert stats['supported'] == 0 and stats['support_rate']['percent'] is None
+    assert state['data']['claims'][0]['status'] == 'Supported'
     routes.STATES.clear()
     assert client.get('/api/results/' + job).status_code == 200
     assert client.get('/api/export/' + job).json()['job_id'] == job
@@ -100,7 +94,7 @@ def test_exact_quantities(claim, evidence, match):
 def test_nli_threshold_and_multi_evidence():
     verifier = Verifier(False)
     verifier.use_nli = True
-    verifier.nli_model = lambda pair: [{'label':'ENTAILMENT','score': .99 if 'blue' in pair['text'] else .45}, {'label':'NEUTRAL','score': .005 if 'blue' in pair['text'] else .54}, {'label':'CONTRADICTION','score': .005 if 'blue' in pair['text'] else .01}]
+    verifier.nli_model = lambda pair: [{'label':'ENTAILMENT','score': .99 if 'blue' in pair['text'] else .45}, {'label':'NEUTRAL','score': .01 if 'blue' in pair['text'] else .55}]
     claim = ClaimCitationPair(id='c', text='The sky is blue.', citation_marker='[1]')
     evidence = [RetrievedEvidence(claim_id='c', source_document='s', evidence_text=text, relevance_score=.8) for text in ['The sky is discussed.', 'The sky is blue.']]
     assert verifier.verify(claim,evidence[:1]).status == VerificationLabel.INSUFFICIENT

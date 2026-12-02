@@ -118,6 +118,75 @@ def test_open_html_full_text_is_extracted_without_reference_list():
     assert validate_identity({'title': TITLE, 'authors': []}, doc)['valid']
 
 
+@pytest.mark.parametrize('backend', ['groq', 'nvidia'])
+def test_upload_pipeline_verifies_claim_from_open_html(monkeypatch, tmp_path, backend):
+    import json
+    from types import SimpleNamespace
+
+    from app.core.models import GroqNLI, NvidiaNLI
+    from app.services.orchestrator import Orchestrator
+
+    article = ''.join(f'<p>{sentence} The researchers recorded experiment number {index}.</p>'
+                      for index, sentence in enumerate(BODY * 30))
+    html = (f'<html><head><meta name="citation_doi" content="10.5555/robot.2021"></head>'
+            f'<body><h1>{TITLE}</h1><h2>Results</h2>{article}</body></html>').encode()
+    router = base_router(landing='https://publisher.example/article').add(
+        'publisher.example/article', httpx.Response(200, content=html, headers={'content-type': 'text/html'}))
+    install_http(monkeypatch, router, tmp_path)
+    monkeypatch.setattr('app.services.source_resolver.get_settings', settings)
+    monkeypatch.setattr('app.services.retriever.CrossEncoder', lambda *args, **kwargs: None)
+    requests = []
+
+    def complete(**kwargs):
+        request = json.loads(kwargs['messages'][-1]['content'])
+        requests.append(request)
+        results = [
+            {'index': passage['index'], 'confidence': .98,
+             'label': 'ENTAILMENT' if BODY[0] in passage['text'] and 'gene function' in request['claim'] else 'NEUTRAL'}
+            for passage in reversed(request['passages'])
+        ]
+        return json.dumps({'results': results})
+
+    if backend == 'nvidia':
+        def nim(request):
+            assert request.url.host == 'integrate.api.nvidia.com'
+            body = json.loads(request.content)
+            assert body['chat_template_kwargs']['enable_thinking'] is False
+            return httpx.Response(200, json={'choices': [{'message': {'content': complete(**body)}}]})
+
+        model = NvidiaNLI(settings(nvidia_api_key='testing'))
+        model._client.close()
+        model._client = httpx.Client(base_url='https://integrate.api.nvidia.com/v1/',
+                                     transport=httpx.MockTransport(nim))
+    else:
+        model = GroqNLI(settings(groq_api_key='testing'))
+        model._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content=complete(**kwargs)))]))))
+    monkeypatch.setattr('app.services.verifier.pipeline', lambda *args, **kwargs: model)
+    monkeypatch.setattr('backend.modules.nli_verifier.get_settings', settings)
+    original_resolve = SourceResolver._resolve
+
+    async def resolve(self, raw):
+        if raw.startswith('[2]'):
+            raise TimeoutError
+        return await original_resolve(self, raw)
+
+    monkeypatch.setattr(SourceResolver, '_resolve', resolve)
+    manuscript = (BODY[0].rstrip('.') + ' [1].\nAnother system ran experiments autonomously [2].\n'
+                  'References\n' + RAW + '\n[2] Grace Hopper. A second automation study. 2020.')
+
+    result = asyncio.run(Orchestrator(use_models=True).run_pipeline(target_text=manuscript))
+
+    assert result.summary.supported_count == 1
+    assert result.claims[0].final_verdict == 'SUPPORTED'
+    assert result.claims[0].source_identification['full_text']['format'] == 'html'
+    assert result.claims[0].evidence_list[0].source_url == 'https://publisher.example/article'
+    assert result.claims[1].final_verdict == 'RETRIEVAL_FAILED'
+    assert len(requests) == 1
+    assert len(requests[0]['passages']) > 1
+
+
 def test_abstract_fallback_is_marked_when_full_text_unavailable(monkeypatch, tmp_path):
     abstract = ' '.join(BODY * 2)
     router = Router().add('api.crossref.org/works/10.5555', {'message': WORK}) \

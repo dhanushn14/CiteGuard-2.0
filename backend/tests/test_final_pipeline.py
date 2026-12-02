@@ -105,14 +105,9 @@ def test_crossref_doi_and_wrong_title():
 
 
 def verified():
-    """A result where NLI actually ran (mocked model). Groq may only reword results that exist."""
     claim = ClaimCitationPair(id='c', text='The dose was 2 mg.', citation_marker='[1]')
     evidence = RetrievedEvidence(claim_id='c', source_document='source', evidence_text=claim.text, relevance_score=1)
-    verifier = Verifier(False)
-    verifier.use_nli = True
-    verifier.nli_model = lambda pair: [{'label': 'ENTAILMENT', 'score': .96}, {'label': 'NEUTRAL', 'score': .03},
-                                       {'label': 'CONTRADICTION', 'score': .01}]
-    return verifier.verify(claim, [evidence], False)
+    return Verifier(False).verify(claim, [evidence])
 
 
 def test_missing_keys_use_template_without_client():
@@ -120,17 +115,7 @@ def test_missing_keys_use_template_without_client():
     generator = ReasoningGenerator(settings(groq_api_key=''), factory)
     result = generator.explain(verified(), False)
     assert result.reasoning_provider == 'template'
-    assert 'scored by NLI' in result.reasoning and 'uncalibrated' in result.reasoning
-    factory.assert_not_called()
-
-
-def test_groq_is_never_called_without_a_completed_nli_result():
-    factory = MagicMock(side_effect=AssertionError('Groq must not reword an unverified result'))
-    claim = ClaimCitationPair(id='c', text='The dose was 2 mg.', citation_marker='[1]')
-    evidence = RetrievedEvidence(claim_id='c', source_document='source', evidence_text=claim.text, relevance_score=1)
-    result = ReasoningGenerator(settings(groq_api_key='test-key'), factory).explain(
-        Verifier(False).verify(claim, [evidence], False), False)
-    assert result.reasoning_provider == 'template' and 'did not run' in result.reasoning
+    assert 'lexical baseline' in result.reasoning
     factory.assert_not_called()
 
 

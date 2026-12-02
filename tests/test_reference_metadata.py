@@ -16,12 +16,6 @@ OPENALEX_PAPER = {
     'authorships': [{'author': {'display_name': 'Alex Smith'}}]
 }
 
-@pytest.fixture(autouse=True)
-def legacy_openalex_enabled(monkeypatch):
-    # conftest disables every provider for safety; these tests drive the legacy enricher with a mocked transport.
-    monkeypatch.setenv('OPENALEX_ENABLED', 'true')
-
-
 def client(handler, enricher_cls):
     return enricher_cls(transport=httpx.MockTransport(handler))
 

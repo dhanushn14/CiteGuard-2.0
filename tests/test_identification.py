@@ -54,6 +54,27 @@ def test_reference_without_doi_is_discoverable_by_metadata():          # case 2
     assert result.score['volume_match'] is True
 
 
+def test_author_year_reference_uses_the_title_after_the_year():
+    raw = ('Hermann, K. and Blunsom, P. (2014). Multilingual distributed representations '
+           'without word align\u0002ment. In Proceedings of the conference.')
+    title = 'Multilingual distributed representations without word alignment'
+    work = crossref_work(title, ['Karl Hermann', 'Phil Blunsom'], 2014, '10.5555/word')
+    result = identify(Router().add('query.bibliographic', {'message': {'items': [work]}}), raw)
+    assert result.status == IDENTIFIED_HIGH
+    assert result.reference['title'] == title
+    assert result.reference['author_surnames'] == ['Hermann', 'Blunsom']
+
+
+def test_author_year_marker_prefers_first_author_and_respects_year_suffix():
+    from app.services.reference_metadata import reference_for_marker
+
+    refs = ['Smith, J., and Lee, K. (2014a). First study.',
+            'Lee, K., and Smith, J. (2014a). Second study.',
+            'Smith, J. (2014b). Revised study.']
+    assert reference_for_marker('(Smith et al., 2014a)', refs) == refs[0]
+    assert reference_for_marker('Smith (2014b)', refs) == refs[2]
+
+
 def test_title_only_reference_with_venue_and_year():                   # case 3
     raw = '[21] Why AI cannot do good science without humans. Nature, 653(8115):650, 2026.'
     work = crossref_work('Why AI cannot do good science without humans', [], 2026, '10.1038/d41586-026-01551-3', venue='Nature')

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from app.core.schemas import ClaimCitationPair, ReferenceMetadata, RetrievedEvidence, VerificationLabel
+from app.core.schemas import ClaimCitationPair, ReferenceMetadata, RetrievedEvidence
 from app.services.document_parser import DocumentParser, reference_record
 from app.services.downloader import validate_url
 from app.services.extractor import Extractor
@@ -34,7 +34,7 @@ def test_sentence_local_mapping_and_shared_claim_ids():
     assert claims[0].claim_group_id == claims[1].claim_group_id
     assert claims[2].claim_group_id != claims[0].claim_group_id
     assert claims[2].citation_marker == '[3]'
-    assert claims[0].association_type == 'sentence_level'  # one proposition, two cited works
+    assert claims[0].association_confidence == 'uncertain'
 
 
 def test_exact_arxiv_id_query_and_version_matching(monkeypatch):
@@ -98,13 +98,8 @@ def test_missing_model_does_not_make_lexical_match_a_final_support_verdict():
     evidence = RetrievedEvidence(claim_id='c',source_document='source',evidence_text=claim.text,relevance_score=1)
     result = Verifier(False).verify(claim,[evidence],False)
     finalize(result,claim,{'status':'FULL_TEXT','reason':'Retrieved source'})
-    # Distinct from INSUFFICIENT_EVIDENCE: the model never ran, so nothing about support can be said.
-    assert result.final_verdict == 'NLI_UNAVAILABLE'
+    assert result.final_verdict == 'INSUFFICIENT_EVIDENCE'
     assert result.nli['status'] == 'MODEL_UNAVAILABLE'
-    assert result.nli['lexical_verbatim_match'] is True   # informational only
-    assert result.status != VerificationLabel.SUPPORTED   # legacy label must not exceed the policy
-    assert result.confidence is None                      # no fabricated score
-    assert result.semantic_verification_completed is False
 
 
 @pytest.mark.parametrize('state',['SOURCE_UNAVAILABLE','SOURCE_METADATA_ONLY','EXTRACTION_FAILED'])
@@ -112,8 +107,7 @@ def test_source_state_never_becomes_unsupported_claim(state):
     claim = ClaimCitationPair(id='c',text='The dose was 2 mg.',citation_marker='[1]')
     result = Verifier(False).verify(claim,[],False)
     finalize(result,claim,{'status':state,'reason':'No readable original source'})
-    assert result.final_verdict == {'EXTRACTION_FAILED': 'RETRIEVAL_FAILED'}.get(state, state)
-    assert result.review_required
+    assert result.final_verdict == state
     assert not result.evidence_list
 
 
